@@ -1,225 +1,394 @@
 /**
- * Kelee Loon plugin store → QX resource converter
- *
- * Usage (rewrite_remote):
- *   ^https:\/\/hub\.kelee\.one\/list\.json(?:[?#].*)?$ url script-response-body https://raw.githubusercontent.com/gogrhw/quantumult-x/refs/heads/main/Scripts/kelee-loon-to-qx.js
- *   ^https:\/\/hub\.kelee\.one\/(?:index\.html)?(?:[?#].*)?$ url script-response-body https://raw.githubusercontent.com/gogrhw/quantumult-x/refs/heads/main/Scripts/kelee-loon-to-qx.js
- *
- *   [mitm]
- *   hostname = hub.kelee.one
- *
- * Mechanism:
- *   Server-side: rewrites /list.json responses, converting Loon plugin URLs
- *   (loon://import?plugin=...) into QX add-resource URLs.
- *   Client-side: injects a <script> that hooks fetch() for /list.json,
- *   converting plugin URLs before the SPA renders them as links.
+ * @name Kelee Loon Plugin to Quantumult X Resource Converter
+ * @description 将 hub.kelee.one 中的 loon://import?plugin=*.lpx 链接实时转换为 Quantumult X 资源解析导入链接
+ * @prerequisite
+ * 1. Quantumult X 需开启全局 MitM 并信任自签根证书（hostname = hub.kelee.one）
+ * 2. 配置文件 [general] 中需配置有效的 resource_parser_url 以解析 .lpx 插件
  */
 
-const LOON_PLUGIN_PREFIX = "loon://import?plugin=";
-const QX_ADD_RESOURCE_PREFIX = "quantumult-x:///add-resource?remote-resource=";
-let convertedCount = 0;
+const LOG_PREFIX = "[hub-kelee-loon-to-qx]";
+const CLIENT_GUARD_FLAG = "__loonToQXClientInstalled";
 
-// ── URL helpers ──────────────────────────────────────────────────────────────
+/**
+ * 自包含转换器工厂：同时供 QX 响应体重写与注入页面的客户端脚本复用
+ */
+function createLoonToQXConverter() {
+  const LOON_PREFIX = "loon://import?";
+  const QX_ADD_RESOURCE_PREFIX = "quantumult-x:///add-resource?remote-resource=";
 
-function getUrlPath(url) {
-  const withoutHash = url.split("#")[0];
-  const withoutQuery = withoutHash.split("?")[0];
-  return withoutQuery;
-}
-
-function getFileNameFromUrl(url) {
-  const path = getUrlPath(url);
-  const slashIndex = path.lastIndexOf("/");
-  return slashIndex === -1 ? path : path.slice(slashIndex + 1);
-}
-
-function sanitizeResourceTag(tag, fallbackTag) {
-  const clean = (value) => String(value || "")
-    .replace(/[,\r\n]+/g, " ")
-    .replace(/[\u0000-\u001f\u007f]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-
-  return clean(tag) || clean(fallbackTag) || "Kelee Plugin";
-}
-
-// ── Loon → QX conversion ────────────────────────────────────────────────────
-
-function loonPluginToQXResource(input, displayName) {
-  if (typeof input !== "string" || input.indexOf(LOON_PLUGIN_PREFIX) !== 0) {
-    return input;
+  function sanitizeTag(rawTag, fallbackName) {
+    const clean = function (val) {
+      if (typeof val !== "string") return "";
+      return val
+        .replace(/[\u0000-\u001f\u007f]/g, " ")
+        .replace(/,/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+    };
+    return clean(rawTag) || clean(fallbackName) || "Kelee Plugin";
   }
 
-  try {
-    const pluginUrl = decodeURIComponent(input.slice(LOON_PLUGIN_PREFIX.length));
-    if (!pluginUrl) {
-      return input;
+  function decodeSafe(str) {
+    try {
+      return decodeURIComponent(str);
+    } catch (_) {
+      return str;
+    }
+  }
+
+  function extractFileName(pluginPath) {
+    const lastSlash = pluginPath.lastIndexOf("/");
+    const base = lastSlash >= 0 ? pluginPath.slice(lastSlash + 1) : pluginPath;
+    return decodeSafe(base.replace(/\.lpx$/i, ""));
+  }
+
+  /**
+   * 将 loon://import?plugin=https://.../xxx.lpx 转换为 quantumult-x:///add-resource?...
+   * 不符合格式时返回 null（天然幂等，已转换的链接会直接跳过）
+   */
+  function loonPluginToQXResource(input, preferredTag) {
+    if (typeof input !== "string") return null;
+    const trimmed = input.trim();
+    if (trimmed.slice(0, LOON_PREFIX.length).toLowerCase() !== LOON_PREFIX) {
+      return null;
     }
 
-    const pluginPath = getUrlPath(pluginUrl);
+    const queryPart = trimmed.slice(LOON_PREFIX.length);
+    const pairs = queryPart.split("&");
+    let rawPlugin = "";
+    let queryTag = "";
+
+    for (let i = 0; i < pairs.length; i++) {
+      const pair = pairs[i];
+      if (!pair) continue;
+      const eqIdx = pair.indexOf("=");
+      const key = (eqIdx >= 0 ? pair.slice(0, eqIdx) : pair).toLowerCase();
+      const val = eqIdx >= 0 ? pair.slice(eqIdx + 1) : "";
+      if (key === "plugin") {
+        rawPlugin = val;
+      } else if ((key === "name" || key === "title") && !queryTag) {
+        queryTag = decodeSafe(val);
+      }
+    }
+
+    if (!rawPlugin) return null;
+
+    const pluginUrl = decodeSafe(rawPlugin.trim());
+    const pluginPath = pluginUrl.split(/[?#]/)[0];
+
     if (!/^https?:\/\//i.test(pluginUrl) || !/\.lpx$/i.test(pluginPath)) {
-      return input;
+      return null;
     }
 
-    const fallbackTag = getFileNameFromUrl(pluginUrl).replace(/\.lpx$/i, "");
-    const tag = sanitizeResourceTag(displayName, fallbackTag);
-    const resourceJson = JSON.stringify({
-      rewrite_remote: [
-        `${pluginUrl}, tag=${tag}, update-interval=172800, opt-parser=true, inserted-resource=true, enabled=true`
-      ]
+    const fallbackName = extractFileName(pluginPath);
+    const safeTag = sanitizeTag(preferredTag || queryTag, fallbackName);
+    const remoteEntry =
+      pluginUrl +
+      ", tag=" +
+      safeTag +
+      ", update-interval=172800, opt-parser=true, enabled=true";
+
+    const payload = JSON.stringify({
+      rewrite_remote: [remoteEntry]
     });
 
-    convertedCount += 1;
-    return `${QX_ADD_RESOURCE_PREFIX}${encodeURIComponent(resourceJson)}`;
-  } catch (_) {
-    return input;
+    return QX_ADD_RESOURCE_PREFIX + encodeURIComponent(payload);
   }
-}
 
-// ── Plugin list rewriting ────────────────────────────────────────────────────
-
-function rewritePluginList(lists) {
-  if (!Array.isArray(lists)) return;
-  lists.forEach((item) => {
-    if (item && typeof item === "object" && typeof item.url === "string") {
-      item.url = loonPluginToQXResource(item.url, item.name || item.title || "");
+  /**
+   * 递归遍历 JSON 对象并转换其中所有 loon://import?plugin= 字段
+   */
+  function rewriteJsonData(node, inheritedTitle) {
+    let count = 0;
+    if (!node || typeof node !== "object") {
+      return count;
     }
-  });
-}
 
-// ── Server-side response rewriting ──────────────────────────────────────────
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i++) {
+        count += rewriteJsonData(node[i], inheritedTitle);
+      }
+      return count;
+    }
 
-function rewriteJsonBody(body) {
-  const data = JSON.parse(body);
-  rewritePluginList(data.lists);
-  return JSON.stringify(data);
-}
+    const currentTitle =
+      (typeof node.name === "string" && node.name.trim()) ||
+      (typeof node.title === "string" && node.title.trim()) ||
+      inheritedTitle ||
+      "";
 
-// ── Client-side injected script ─────────────────────────────────────────────
-
-function getSharedConverterSource() {
-  return [
-    getUrlPath,
-    getFileNameFromUrl,
-    sanitizeResourceTag,
-    loonPluginToQXResource,
-    rewritePluginList
-  ].map((fn) => fn.toString()).join("\n\n");
-}
-
-function getClientConverterScript() {
-  const sharedConverterSource = getSharedConverterSource();
-
-  return String.raw`
-<script>
-(function () {
-  if (window.__loonToQXClientInstalled) return;
-  window.__loonToQXClientInstalled = true;
-
-  var LOON_PLUGIN_PREFIX = ${JSON.stringify(LOON_PLUGIN_PREFIX)};
-  var QX_ADD_RESOURCE_PREFIX = ${JSON.stringify(QX_ADD_RESOURCE_PREFIX)};
-  var convertedCount = 0;
-
-${sharedConverterSource}
-
-  // Intercept fetch() so dynamically-loaded /list.json is also converted
-  var nativeFetch = window.fetch;
-  if (typeof nativeFetch === "function") {
-    window.fetch = async function () {
-      var response = await nativeFetch.apply(this, arguments);
-
-      try {
-        var request = arguments[0];
-        var requestUrl = typeof request === "string" ? request : request && request.url;
-        var resolvedUrl = new URL(requestUrl, location.href);
-
-        if (resolvedUrl.origin === location.origin && resolvedUrl.pathname.endsWith("/list.json")) {
-          var data = await response.clone().json();
-          rewritePluginList(data.lists);
-
-          var headers = new Headers(response.headers);
-          headers.set("content-type", "application/json; charset=utf-8");
-
-          return new Response(JSON.stringify(data), {
-            status: response.status,
-            statusText: response.statusText,
-            headers: headers,
-          });
+    const keys = Object.keys(node);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const v = node[k];
+      if (typeof v === "string") {
+        const converted = loonPluginToQXResource(v, currentTitle);
+        if (converted) {
+          node[k] = converted;
+          count += 1;
         }
-      } catch (_) {}
+      } else if (v && typeof v === "object") {
+        count += rewriteJsonData(v, currentTitle);
+      }
+    }
 
-      return response;
+    return count;
+  }
+
+  return {
+    loonPluginToQXResource: loonPluginToQXResource,
+    rewriteJsonData: rewriteJsonData
+  };
+}
+
+/**
+ * 构建注入到网页端执行的客户端脚本（Fetch Hook + DOM 监听 + 点击事件捕获）
+ */
+function buildClientScript() {
+  return `
+(function () {
+  if (window.${CLIENT_GUARD_FLAG}) return;
+  window.${CLIENT_GUARD_FLAG} = true;
+
+  var converter = (${createLoonToQXConverter.toString()})();
+  var GENERIC_BTN_TEXT = /^(安装|导入|添加|获取|下载|一键安装|点击安装|install|import|add|get|loon|qx|quantumult\\s*x)$/i;
+
+  function resolveAnchorTag(anchor) {
+    if (!anchor) return "";
+    var attrTitle =
+      anchor.getAttribute("data-name") ||
+      anchor.getAttribute("data-title") ||
+      anchor.getAttribute("title") ||
+      anchor.getAttribute("aria-label") ||
+      "";
+    if (attrTitle && !GENERIC_BTN_TEXT.test(attrTitle.trim())) {
+      return attrTitle.trim();
+    }
+
+    var ownText = (anchor.textContent || "").trim();
+    if (ownText && ownText.length <= 60 && !GENERIC_BTN_TEXT.test(ownText)) {
+      return ownText;
+    }
+
+    var card = anchor.closest
+      ? anchor.closest("article, section, li, [class*='card'], [class*='item'], [class*='plugin']")
+      : null;
+    if (card) {
+      var heading = card.querySelector("h1, h2, h3, h4, [class*='title'], [class*='name']");
+      if (heading && heading.textContent) {
+        var hText = heading.textContent.trim();
+        if (hText && hText.length <= 60 && !GENERIC_BTN_TEXT.test(hText)) {
+          return hText;
+        }
+      }
+    }
+    return "";
+  }
+
+  function convertAnchor(anchor) {
+    if (!anchor || anchor.nodeType !== 1) return false;
+    var rawHref = anchor.getAttribute("href");
+    if (!rawHref) return false;
+
+    var preferredTag = resolveAnchorTag(anchor);
+    var converted = converter.loonPluginToQXResource(rawHref, preferredTag);
+    if (!converted) return false;
+
+    anchor.setAttribute("href", converted);
+    anchor.setAttribute("data-qx-converted", "1");
+    return true;
+  }
+
+  function scanAndConvertDom(root) {
+    var scope = root && root.querySelectorAll ? root : document;
+    if (scope.matches && scope.matches("a[href]")) {
+      convertAnchor(scope);
+    }
+    var links = scope.querySelectorAll("a[href]");
+    for (var i = 0; i < links.length; i++) {
+      convertAnchor(links[i]);
+    }
+  }
+
+  // 1. 劫持 window.fetch，兜底动态拉取的 JSON 数据
+  if (typeof window.fetch === "function") {
+    var nativeFetch = window.fetch;
+    window.fetch = function (input, init) {
+      return nativeFetch.apply(this, arguments).then(function (response) {
+        try {
+          var contentType = (response.headers && response.headers.get("content-type")) || "";
+          var reqUrl = typeof input === "string" ? input : (input && input.url) || "";
+          if (contentType.indexOf("application/json") !== -1 || /\\.json(?:[?#]|$)/i.test(reqUrl)) {
+            return response
+              .clone()
+              .text()
+              .then(function (text) {
+                var parsed = JSON.parse(text);
+                var count = converter.rewriteJsonData(parsed, "");
+                if (count > 0) {
+                  var headers = new Headers(response.headers);
+                  headers.delete("content-length");
+                  return new Response(JSON.stringify(parsed), {
+                    status: response.status,
+                    statusText: response.statusText,
+                    headers: headers
+                  });
+                }
+                return response;
+              })
+              .catch(function () {
+                return response;
+              });
+          }
+        } catch (_) {}
+        return response;
+      });
     };
   }
 
+  // 2. 点击事件捕获阶段兜底（防止动态修改 href 或通过 JS 触发跳转）
+  document.addEventListener(
+    "click",
+    function (event) {
+      var target = event.target;
+      var anchor = target && target.closest ? target.closest("a[href]") : null;
+      if (!anchor) return;
+
+      var href = anchor.getAttribute("href") || "";
+      if (href.toLowerCase().indexOf("loon://import?") === 0) {
+        if (convertAnchor(anchor)) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          window.location.href = anchor.getAttribute("href");
+        }
+      }
+    },
+    true
+  );
+
+  // 3. DOM 监听兜底（覆盖前端组件渲染及异步列表加载）
+  function startDomObserver() {
+    scanAndConvertDom(document);
+    if (typeof MutationObserver !== "function" || !document.documentElement) return;
+
+    var observer = new MutationObserver(function (mutations) {
+      for (var i = 0; i < mutations.length; i++) {
+        var mutation = mutations[i];
+        if (mutation.type === "attributes" && mutation.attributeName === "href") {
+          convertAnchor(mutation.target);
+        } else if (mutation.type === "childList" && mutation.addedNodes) {
+          for (var j = 0; j < mutation.addedNodes.length; j++) {
+            var added = mutation.addedNodes[j];
+            if (added && added.nodeType === 1) {
+              scanAndConvertDom(added);
+            }
+          }
+        }
+      }
+    });
+
+    observer.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["href"]
+    });
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", startDomObserver);
+  } else {
+    startDomObserver();
+  }
 })();
-</script>
 `;
 }
 
-function injectClientConverter(body) {
-  if (body.includes("__loonToQXClientInstalled")) {
-    return body;
+function getHeaderValue(headers, name) {
+  if (!headers) return "";
+  const target = name.toLowerCase();
+  const keys = Object.keys(headers);
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i].toLowerCase() === target) {
+      return String(headers[keys[i]] || "");
+    }
   }
-
-  const script = getClientConverterScript();
-  if (body.includes("</head>")) {
-    return body.replace("</head>", `${script}\n</head>`);
-  }
-
-  if (body.includes("</body>")) {
-    return body.replace("</body>", `${script}\n</body>`);
-  }
-
-  return `${body}\n${script}`;
+  return "";
 }
 
-// ── Response routing ────────────────────────────────────────────────────────
+function deleteContentLength(headers) {
+  if (!headers) return;
+  delete headers["Content-Length"];
+  delete headers["content-length"];
+}
 
-function rewriteBody(body, url) {
-  if (!body || typeof body !== "string") {
-    return body;
+function injectScriptIntoHtml(html, inlineScript) {
+  const scriptTag = `<script>${inlineScript}</script>`;
+  if (/<\/body>/i.test(html)) {
+    return html.replace(/<\/body>/i, `${scriptTag}</body>`);
+  }
+  if (/<\/head>/i.test(html)) {
+    return html.replace(/<\/head>/i, `${scriptTag}</head>`);
+  }
+  return `${html}\n${scriptTag}`;
+}
+
+function main() {
+  if (typeof $response === "undefined") {
+    $done({});
+    return;
   }
 
-  // JSON API: convert Loon plugin URLs in the response data
-  if (/\/list\.json(?:[?#].*)?$/.test(url)) {
-    if (!body.trim()) {
-      return body;
+  const body = $response.body;
+  const headers = Object.assign({}, $response.headers || {});
+
+  if (typeof body !== "string" || !body.length) {
+    $done({ body, headers });
+    return;
+  }
+
+  try {
+    const reqUrl = typeof $request !== "undefined" && $request.url ? $request.url : "";
+    const contentType = getHeaderValue(headers, "content-type").toLowerCase();
+
+    // 场景 A：JSON 接口响应（如 /list.json）
+    if (contentType.indexOf("application/json") !== -1 || /\/list\.json(?:[?#]|$)/i.test(reqUrl)) {
+      const converter = createLoonToQXConverter();
+      const data = JSON.parse(body);
+      const convertedCount = converter.rewriteJsonData(data, "");
+      console.log(`${LOG_PREFIX} JSON converted ${convertedCount} link(s) from ${reqUrl}`);
+
+      if (convertedCount > 0) {
+        deleteContentLength(headers);
+        $done({ body: JSON.stringify(data), headers });
+        return;
+      }
+      $done({ body, headers });
+      return;
     }
 
-    return rewriteJsonBody(body);
-  }
+    // 场景 B：HTML 入口页面，注入客户端 Fetch + DOM 兜底脚本
+    if (
+      contentType.indexOf("text/html") !== -1 ||
+      /^https?:\/\/[^/]+\/(?:index\.html)?(?:[?#].*)?$/i.test(reqUrl)
+    ) {
+      if (body.indexOf(CLIENT_GUARD_FLAG) !== -1) {
+        $done({ body, headers });
+        return;
+      }
 
-  // HTML page: inject the client-side converter script
-  if (/\/(?:index\.html)?(?:[?#].*)?$/.test(url)) {
-    return injectClientConverter(body);
-  }
+      const modifiedHtml = injectScriptIntoHtml(body, buildClientScript());
+      deleteContentLength(headers);
+      console.log(`${LOG_PREFIX} injected DOM/Fetch converter into ${reqUrl}`);
+      $done({ body: modifiedHtml, headers });
+      return;
+    }
 
-  return body;
+    $done({ body, headers });
+  } catch (err) {
+    console.log(`${LOG_PREFIX} error: ${err && err.message ? err.message : err}`);
+    $done({ body, headers });
+  }
 }
 
-// ── Entry point ──────────────────────────────────────────────────────────────
-
-convertedCount = 0;
-
-let body = $response.body || "";
-let headers = $response.headers || {};
-
-try {
-  const requestUrl = $request.url || "";
-  body = rewriteBody(body, requestUrl);
-  console.log(`hub-kelee-loon-to-qx converted ${convertedCount} link(s) for ${requestUrl}`);
-
-  // Drop Content-Length since the body may have changed size
-  if (headers["Content-Length"]) {
-    delete headers["Content-Length"];
-  }
-  if (headers["content-length"]) {
-    delete headers["content-length"];
-  }
-
-  $done({ body, headers });
-} catch (error) {
-  console.log(`hub-kelee-loon-to-qx failed: ${error.message}`);
-  $done({ body, headers });
-}
+main();
